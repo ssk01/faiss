@@ -172,6 +172,9 @@ struct HNSW {
     // See impl/VisitedTable.h.
     std::optional<bool> use_visited_hashset;
 
+    /// Level 0 uses only its valid prefix. Upper levels retain fixed sizes.
+    bool compact_l0 = false;
+
     // methods that initialize the tree sizes
 
     /// initialize the assign_probas and cum_nneighbor_per_level to
