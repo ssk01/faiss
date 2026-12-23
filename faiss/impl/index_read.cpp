@@ -2758,7 +2758,6 @@ std::unique_ptr<Index> read_index_up(IOReader* f, int io_flags) {
             }
         }
         const bool compact = (io_flags & IO_FLAG_HNSW_COMPACT_L0) &&
-                index_read_nesting_depth == 1 &&
                 (h == fourcc("IHNf") || h == fourcc("IHNs"));
         read_HNSW(idxhnsw->hnsw, f, compact);
         // Cross-check HNSW graph size against index header ntotal

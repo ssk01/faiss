@@ -194,6 +194,15 @@ class TestHNSWTest(unittest.TestCase):
     def test_compact_level0(self):
         self.check_compact_level0(self.index)
 
+    def test_compact_level0_nested(self):
+        data = faiss.serialize_index(faiss.IndexPreTransform(self.index))
+        loaded = faiss.deserialize_index(data, faiss.IO_FLAG_HNSW_COMPACT_L0)
+        self.assertTrue(faiss.downcast_index(loaded.index).hnsw.compact_l0)
+        D, I = self.index.search(self.xq, 10)
+        D2, I2 = loaded.search(self.xq, 10)
+        np.testing.assert_array_equal(I2, I)
+        np.testing.assert_array_equal(D2, D)
+
     def test_compact_level0_sq8(self):
         index = faiss.IndexHNSWSQ(
             self.d, faiss.ScalarQuantizer.QT_8bit, self.M
