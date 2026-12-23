@@ -69,6 +69,9 @@ const int IO_FLAG_MMAP = IO_FLAG_SKIP_IVF_DATA | 0x646f0000;
 // this is a temporary solution, it is expected to be merged with IO_FLAG_MMAP
 //   after OnDiskInvertedLists get properly updated.
 const int IO_FLAG_MMAP_IFC = 1 << 9;
+/// Load a top-level HNSW Flat or SQ index for search in one pass.
+/// Reserves the original neighbor capacity but only stores compact rows.
+const int IO_FLAG_HNSW_COMPACT_L0 = 1 << 10;
 
 FAISS_API extern bool index_read_warn_on_null_invlists;
 
