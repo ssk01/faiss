@@ -611,25 +611,13 @@ void IndexHNSW::compact_level0() {
                 offsets[i + 1] - offsets[i] == size_t(width));
     }
 
-    // The write cursor never advances past the next unread block. Both
-    // moves can overlap their sources, including within the current node.
     auto* ids = neighbors.data();
     size_t dst = 0;
     for (size_t i = 0; i < n; ++i) {
         const size_t src = offsets[i];
-        const size_t upper = src + capacity;
-        const size_t tail = offsets[i + 1] - upper;
-        size_t used = 0;
-        while (src + used < upper && ids[src + used] >= 0) {
-            ++used;
-        }
         offsets[i] = dst;
-        std::memmove(ids + dst, ids + src, used * sizeof(*ids));
-        dst += used;
-        if (tail) {
-            std::memmove(ids + dst, ids + upper, tail * sizeof(*ids));
-            dst += tail;
-        }
+        dst += hnsw_detail::compact_level0_row(
+                ids + dst, ids + src, offsets[i + 1] - src, capacity);
     }
     offsets[n] = dst;
     neighbors.resize(dst);

@@ -1278,12 +1278,13 @@ static void validate_HNSW_layout(const HNSW& hnsw, size_t nb_neighbors_size) {
 }
 
 static void read_HNSW(HNSW& hnsw, IOReader* f, bool compact = false) {
+    using Id = HNSW::storage_idx_t;
     READVECTOR(hnsw.assign_probas);
     READVECTOR(hnsw.cum_nneighbor_per_level);
     read_vector(hnsw.levels, f);
     const size_t ntotal = hnsw.levels.size();
-    auto check_ids = [ntotal](const auto& ids, size_t start) {
-        for (size_t i = 0; i < ids.size(); ++i) {
+    auto check_ids = [ntotal](const Id* ids, size_t count, size_t start) {
+        for (size_t i = 0; i < count; ++i) {
             const auto id = ids[i];
             FAISS_THROW_IF_NOT_FMT(
                     id >= -1 && id < (int)ntotal,
@@ -1300,36 +1301,35 @@ static void read_HNSW(HNSW& hnsw, IOReader* f, bool compact = false) {
         READVECTOR(offsets);
         size_t size;
         READ1(size);
-        std::vector<HNSW::storage_idx_t> packed, row;
         FAISS_THROW_IF_NOT(
-                size <
-                get_deserialization_vector_byte_limit() / sizeof(packed[0]));
+                size < get_deserialization_vector_byte_limit() / sizeof(Id));
         validate_HNSW_layout(hnsw, size);
         FAISS_THROW_IF_NOT(offsets.front() == 0 && offsets.back() == size);
         const int capacity = hnsw.nb_neighbors(0);
         FAISS_THROW_IF_NOT(capacity > 0);
 
+        std::vector<Id> packed;
         packed.reserve(size);
+        size_t dst = 0;
         for (size_t i = 0; i < ntotal; ++i) {
-            row.resize(offsets[i + 1] - offsets[i]);
-            READANDCHECK(row.data(), row.size());
-            check_ids(row, offsets[i]);
-
-            // Keep the occupied L0 prefix and all upper-level slots.
-            offsets[i] = packed.size();
-            const auto upper = row.begin() + capacity;
-            const auto cutoff = std::find(row.begin(), upper, -1);
-            packed.insert(packed.end(), row.begin(), cutoff);
-            packed.insert(packed.end(), upper, row.end());
+            // Read directly over the unused tail of the previous row.
+            const size_t width = offsets[i + 1] - offsets[i];
+            packed.resize(dst + width);
+            Id* row = packed.data() + dst;
+            READANDCHECK(row, width);
+            check_ids(row, width, offsets[i]);
+            offsets[i] = dst;
+            dst += hnsw_detail::compact_level0_row(row, row, width, capacity);
         }
-        offsets.back() = packed.size();
+        offsets.back() = dst;
+        packed.resize(dst);
         hnsw.neighbors = std::move(packed);
         hnsw.compact_l0 = true;
     } else {
         read_vector(hnsw.offsets, f);
         read_vector(hnsw.neighbors, f);
         validate_HNSW_layout(hnsw, hnsw.neighbors.size());
-        check_ids(hnsw.neighbors, 0);
+        check_ids(hnsw.neighbors.data(), hnsw.neighbors.size(), 0);
     }
 
     READ1(hnsw.entry_point);
