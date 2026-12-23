@@ -1214,8 +1214,9 @@ void read_ScalarQuantizer(
     }
 }
 
-static void validate_HNSW_layout(const HNSW& hnsw, size_t nb_neighbors_size) {
+static void validate_HNSW(const HNSW& hnsw) {
     size_t ntotal = hnsw.levels.size();
+    size_t nb_neighbors_size = hnsw.neighbors.size();
 
     // cum_nneighbor_per_level must be non-empty and monotonically
     // non-decreasing, starting at 0
@@ -1240,9 +1241,9 @@ static void validate_HNSW_layout(const HNSW& hnsw, size_t nb_neighbors_size) {
     size_t cum_size = hnsw.cum_nneighbor_per_level.size();
     for (size_t i = 0; i < ntotal; i++) {
         FAISS_THROW_IF_NOT_FMT(
-                hnsw.levels[i] > 0 &&
+                hnsw.levels[i] >= 0 &&
                         static_cast<size_t>(hnsw.levels[i]) < cum_size,
-                "HNSW levels[%zd] = %d out of range [1, %zd)",
+                "HNSW levels[%zd] = %d out of range [0, %zd)",
                 i,
                 hnsw.levels[i],
                 cum_size);
@@ -1263,83 +1264,18 @@ static void validate_HNSW_layout(const HNSW& hnsw, size_t nb_neighbors_size) {
                 hnsw.offsets[i],
                 nb_neighbors_size);
         if (i > 0) {
-            const int width = hnsw.cum_nb_neighbors(hnsw.levels[i - 1]);
             FAISS_THROW_IF_NOT_FMT(
-                    hnsw.offsets[i] >= hnsw.offsets[i - 1] &&
-                            hnsw.offsets[i] - hnsw.offsets[i - 1] ==
-                                    size_t(width),
+                    hnsw.offsets[i] ==
+                            hnsw.offsets[i - 1] +
+                                    hnsw.cum_nneighbor_per_level
+                                            [hnsw.levels[i - 1]],
                     "HNSW offsets not increasing by cum_neighbor_per_level at %zd: %zd + %d != %zd",
                     i,
                     hnsw.offsets[i - 1],
-                    width,
+                    hnsw.cum_nneighbor_per_level[hnsw.levels[i - 1]],
                     hnsw.offsets[i]);
         }
     }
-}
-
-static void read_HNSW(HNSW& hnsw, IOReader* f, bool compact = false) {
-    using Id = HNSW::storage_idx_t;
-    READVECTOR(hnsw.assign_probas);
-    READVECTOR(hnsw.cum_nneighbor_per_level);
-    read_vector(hnsw.levels, f);
-    const size_t ntotal = hnsw.levels.size();
-    auto check_ids = [ntotal](const Id* ids, size_t count, size_t start) {
-        for (size_t i = 0; i < count; ++i) {
-            const auto id = ids[i];
-            FAISS_THROW_IF_NOT_FMT(
-                    id >= -1 && id < (int)ntotal,
-                    "HNSW neighbors[%zd] = %d out of range [-1, %zd)",
-                    start + i,
-                    (int)id,
-                    ntotal);
-        }
-    };
-
-    if (compact) {
-        // Offsets must be writable even when the reader provides views.
-        auto& offsets = hnsw.offsets;
-        READVECTOR(offsets);
-        size_t size;
-        READ1(size);
-        FAISS_THROW_IF_NOT(
-                size < get_deserialization_vector_byte_limit() / sizeof(Id));
-        validate_HNSW_layout(hnsw, size);
-        FAISS_THROW_IF_NOT(offsets.front() == 0 && offsets.back() == size);
-        const int capacity = hnsw.nb_neighbors(0);
-        FAISS_THROW_IF_NOT(capacity > 0);
-
-        std::vector<Id> packed;
-        packed.reserve(size);
-        size_t dst = 0;
-        for (size_t i = 0; i < ntotal; ++i) {
-            // Read directly over the unused tail of the previous row.
-            const size_t width = offsets[i + 1] - offsets[i];
-            packed.resize(dst + width);
-            Id* row = packed.data() + dst;
-            READANDCHECK(row, width);
-            check_ids(row, width, offsets[i]);
-            offsets[i] = dst;
-            dst += hnsw_detail::compact_level0_row(row, row, width, capacity);
-        }
-        offsets.back() = dst;
-        packed.resize(dst);
-        hnsw.neighbors = std::move(packed);
-        hnsw.compact_l0 = true;
-    } else {
-        read_vector(hnsw.offsets, f);
-        read_vector(hnsw.neighbors, f);
-        validate_HNSW_layout(hnsw, hnsw.neighbors.size());
-        check_ids(hnsw.neighbors.data(), hnsw.neighbors.size(), 0);
-    }
-
-    READ1(hnsw.entry_point);
-    READ1(hnsw.max_level);
-    READ1(hnsw.efConstruction);
-    READ1(hnsw.efSearch);
-
-    // // deprecated field
-    // READ1(hnsw.upper_beam);
-    READ1_DUMMY(int)
 
     // max_level must be valid
     FAISS_THROW_IF_NOT_FMT(
@@ -1354,6 +1290,123 @@ static void read_HNSW(HNSW& hnsw, IOReader* f, bool compact = false) {
             "HNSW entry_point %d out of range [-1, %zd)",
             (int)hnsw.entry_point,
             ntotal);
+
+    // All neighbor ids must be -1 or in [0, ntotal)
+    for (size_t i = 0; i < nb_neighbors_size; i++) {
+        auto id = hnsw.neighbors[i];
+        FAISS_THROW_IF_NOT_FMT(
+                id >= -1 && id < (int)ntotal,
+                "HNSW neighbors[%zd] = %d out of range [-1, %zd)",
+                i,
+                (int)id,
+                ntotal);
+    }
+
+    // For each node, verify that its level is valid and that
+    // offsets[i] + cum_nneighbor_per_level[levels[i]] <= neighbors.size().
+    // This ensures neighbor_range() can never produce an out-of-bounds offset
+    // into neighbors.
+    int cum_levels = (int)hnsw.cum_nneighbor_per_level.size();
+    for (size_t i = 0; i < ntotal; i++) {
+        int level = hnsw.levels[i];
+        FAISS_CHECK_RANGE(level, 1, cum_levels + 1);
+        size_t end = hnsw.offsets[i] + hnsw.cum_nneighbor_per_level[level];
+        FAISS_THROW_IF_NOT_FMT(
+                end <= nb_neighbors_size,
+                "HNSW neighbor range overflow for node %zd: "
+                "offsets[%zd] (%zd) + cum_nneighbor_per_level[%d] (%d) "
+                "= %zd > neighbors.size() (%zd)",
+                i,
+                i,
+                hnsw.offsets[i],
+                level,
+                hnsw.cum_nneighbor_per_level[level],
+                end,
+                nb_neighbors_size);
+    }
+}
+
+static void read_compact_neighbors(HNSW& hnsw, IOReader* f) {
+    using Id = HNSW::storage_idx_t;
+    const size_t ntotal = hnsw.levels.size();
+    const auto& cum = hnsw.cum_nneighbor_per_level;
+    // Compaction needs writable offsets even when the reader provides views.
+    auto& offsets = hnsw.offsets;
+    READVECTOR(offsets);
+    size_t size;
+    READ1(size);
+    FAISS_THROW_IF_NOT(
+            size < get_deserialization_vector_byte_limit() / sizeof(Id));
+
+    // Check the original row widths before allocating and rewriting offsets.
+    FAISS_THROW_IF_NOT(
+            cum.size() >= 2 && cum[0] == 0 && cum[1] > 0 &&
+            std::is_sorted(cum.begin(), cum.end()));
+    FAISS_THROW_IF_NOT(
+            offsets.size() == ntotal + 1 && offsets.front() == 0 &&
+            offsets.back() == size);
+    for (size_t i = 0; i < ntotal; ++i) {
+        const int level = hnsw.levels[i];
+        FAISS_CHECK_RANGE(level, 1, cum.size());
+        FAISS_THROW_IF_NOT(
+                offsets[i + 1] <= size &&
+                offsets[i + 1] == offsets[i] + cum[level]);
+    }
+
+    std::vector<Id> packed;
+    packed.reserve(size);
+    size_t dst = 0;
+    for (size_t i = 0; i < ntotal; ++i) {
+        // Read directly over the unused tail of the previous row.
+        const size_t width = offsets[i + 1] - offsets[i];
+        packed.resize(dst + width);
+        Id* row = packed.data() + dst;
+        READANDCHECK(row, width);
+        for (size_t j = 0; j < width; ++j) {
+            FAISS_THROW_IF_NOT_FMT(
+                    row[j] >= -1 && row[j] < (int)ntotal,
+                    "HNSW neighbors[%zd] = %d out of range [-1, %zd)",
+                    offsets[i] + j,
+                    (int)row[j],
+                    ntotal);
+        }
+        offsets[i] = dst;
+        dst += hnsw_detail::compact_level0_row(row, row, width, cum[1]);
+    }
+    offsets.back() = dst;
+    packed.resize(dst);
+    hnsw.neighbors = std::move(packed);
+    hnsw.compact_l0 = true;
+}
+
+static void read_HNSW(HNSW& hnsw, IOReader* f, bool compact = false) {
+    READVECTOR(hnsw.assign_probas);
+    READVECTOR(hnsw.cum_nneighbor_per_level);
+    read_vector(hnsw.levels, f);
+    if (compact) {
+        read_compact_neighbors(hnsw, f);
+    } else {
+        read_vector(hnsw.offsets, f);
+        read_vector(hnsw.neighbors, f);
+    }
+
+    READ1(hnsw.entry_point);
+    READ1(hnsw.max_level);
+    READ1(hnsw.efConstruction);
+    READ1(hnsw.efSearch);
+
+    // // deprecated field
+    // READ1(hnsw.upper_beam);
+    READ1_DUMMY(int)
+
+    if (compact) {
+        // The original layout was checked before compaction.
+        FAISS_THROW_IF_NOT(
+                hnsw.max_level < (int)hnsw.cum_nneighbor_per_level.size());
+        FAISS_CHECK_RANGE(hnsw.entry_point, -1, hnsw.levels.size());
+    } else {
+        validate_HNSW(hnsw);
+    }
 }
 
 static void read_NSG(NSG& nsg, IOReader* f) {
