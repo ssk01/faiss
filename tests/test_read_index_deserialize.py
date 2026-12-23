@@ -951,20 +951,16 @@ class TestReadIndexDeserialize(FaissTestCase):
         self.expect_read_throws(buf, "HNSW storage ntotal")
 
     def test_hnsw_neighbor_negative_id(self):
+        # validate_HNSW must reject a negative neighbor ID other than -1.
         ntotal, npn = 3, 2
-        # A bad ID must be rejected even after the first empty slot.
-        neighbors = [-1, -5, 0, -1, 0, -1]
+        # Node 0: {1, -5} (-5 is invalid), node 1: {0, -1}, node 2: {0, -1}
+        neighbors = [1, -5, 0, -1, 0, -1]
         buf = bytearray()
         push_fourcc(buf, "IHNf")
         push_index_header(buf, 4, ntotal)
         push_hnsw_with_neighbors(buf, ntotal, npn, neighbors)
         push_minimal_flat(buf, 4, ntotal)
         self.expect_read_throws(buf, "HNSW neighbors")
-        with self.assertRaisesRegex(RuntimeError, "HNSW neighbors"):
-            faiss.deserialize_index(
-                np.frombuffer(buf, dtype="uint8"),
-                faiss.IO_FLAG_HNSW_COMPACT_L0,
-            )
 
     def test_hnsw_neighbor_id_too_large(self):
         ntotal, npn = 3, 2

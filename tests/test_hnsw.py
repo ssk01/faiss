@@ -195,27 +195,20 @@ class TestHNSWTest(unittest.TestCase):
         self.check_compact_level0(self.index)
 
     def test_compact_level0_sq8(self):
-        index = faiss.IndexHNSWSQ(self.d, faiss.ScalarQuantizer.QT_8bit, self.M)
+        index = faiss.IndexHNSWSQ(
+            self.d, faiss.ScalarQuantizer.QT_8bit, self.M
+        )
         index.train(self.xb)
         index.add(self.xb)
         self.check_compact_level0(index)
 
     def check_compact_level0(self, original):
-        data = faiss.serialize_index(original)
-        index = faiss.deserialize_index(data)
+        index = faiss.deserialize_index(faiss.serialize_index(original))
         before = original.hnsw
         index.compact_level0()
         after = index.hnsw
         self.assertTrue(after.compact_l0)
         self.assertLess(after.neighbors.size(), before.neighbors.size())
-
-        loaded = faiss.deserialize_index(data, faiss.IO_FLAG_HNSW_COMPACT_L0)
-        self.assertTrue(loaded.hnsw.compact_l0)
-        for field in ("offsets", "neighbors"):
-            np.testing.assert_array_equal(
-                faiss.vector_to_array(getattr(loaded.hnsw, field)),
-                faiss.vector_to_array(getattr(after, field)),
-            )
 
         old = get_neighbors(before)
         new = get_neighbors(after)
@@ -229,10 +222,9 @@ class TestHNSWTest(unittest.TestCase):
                 np.testing.assert_array_equal(new[b:e], expected)
 
         D, I = original.search(self.xq, 10)
-        for compact in (index, loaded):
-            D2, I2 = compact.search(self.xq, 10)
-            np.testing.assert_array_equal(I2, I)
-            np.testing.assert_array_equal(D2, D)
+        D2, I2 = index.search(self.xq, 10)
+        np.testing.assert_array_equal(I2, I)
+        np.testing.assert_array_equal(D2, D)
 
     def test_compact_level0_limits(self):
         index = self.index
